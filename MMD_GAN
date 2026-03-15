@@ -1,0 +1,1219 @@
+# %% [Cell 1] Configuration & Data Loading
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import os
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import MinMaxScaler
+import torch.nn.functional as F
+
+class Config:
+    # 경로 설정
+    DIR_B_RAW = r"E:\2ndstructuredata\raw data"
+    FILE_B = "healthyclean.txt"
+    SYNTH_DATA_DIR = r"E:\2ndstructuredata\Code_9_Final_Export\Synthetic_B_Data"
+    SAVE_DIR = r"E:\2ndstructuredata\Code_22_Optimized_MMDGAN"
+    
+    # 기본 설정
+    WINDOW_SIZE = 128
+    CHANNELS = 8
+    TRAIN_SIZE = 1000
+    VAL_SIZE = 500
+    NUM_SAMPLES = 500
+    
+    # 💡 NSGA-II 최적 하이퍼파라미터 적용 (MMD-GAN 용)
+    N1 = 35
+    N2 = 19
+    KERNEL_SIZE = 6
+    ALPHA = 0.3799
+    STRIDE = 3
+    LR = 0.001926
+    EPOCHS = 112
+    BATCH_SIZE = 96
+    
+    LATENT_DIM = 100
+    FEAT_DIM = 64 # MMD-GAN의 핵심: 64차원 특징 공간
+    
+    DAMAGE_CASES_B = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+    SYNTHETIC_DI_STEPS = np.arange(0.0, 1.01, 0.02)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+cfg = Config()
+if not os.path.exists(cfg.SAVE_DIR): os.makedirs(cfg.SAVE_DIR)
+
+# 전역(Global) 스케일러 및 데이터 저장 변수
+scaler_B = None
+Train_H, Val_H = None, None
+
+def load_health_data():
+    global scaler_B, Train_H, Val_H
+    path = os.path.join(cfg.DIR_B_RAW, cfg.FILE_B)
+    raw = [float(line.split()[1]) for line in open(path, 'r') if len(line.split()) >= 2]
+    data = np.array(raw, dtype=np.float32).reshape(cfg.CHANNELS, -1)
+    ns = data.shape[1] // cfg.WINDOW_SIZE
+    data = data[:, :ns * cfg.WINDOW_SIZE]
+    
+    reshaped = data.reshape(cfg.CHANNELS, ns, cfg.WINDOW_SIZE).transpose(1, 0, 2).reshape(ns, -1)
+    scaler_B = MinMaxScaler(feature_range=(0, 1)).fit(reshaped)
+    norm_data = (scaler_B.transform(reshaped) * 2.0) - 1.0 
+    norm_data = norm_data.reshape(-1, cfg.CHANNELS, cfg.WINDOW_SIZE)
+    
+    np.random.seed(42)
+    indices = np.random.permutation(ns)
+    Train_H = norm_data[indices[:cfg.TRAIN_SIZE]]
+    Val_H = norm_data[indices[cfg.TRAIN_SIZE:cfg.TRAIN_SIZE + cfg.VAL_SIZE]]
+    print(f"✅ Healthy Data Loaded: Train {Train_H.shape}, Val {Val_H.shape}")
+
+def load_damage_data(path, is_synth=False):
+    try:
+        if is_synth: data = np.loadtxt(path, delimiter='\t').T 
+        else:
+            raw = [float(line.split()[1]) for line in open(path, 'r') if len(line.split()) >= 2]
+            data = np.array(raw, dtype=np.float32).reshape(cfg.CHANNELS, -1)
+            
+        ns = data.shape[1] // cfg.WINDOW_SIZE
+        if ns == 0: return None
+        data = data[:, :ns * cfg.WINDOW_SIZE]
+        reshaped = data.reshape(cfg.CHANNELS, ns, cfg.WINDOW_SIZE).transpose(1, 0, 2).reshape(ns, -1)
+        norm_data = (scaler_B.transform(reshaped) * 2.0) - 1.0 
+        norm_data = norm_data.reshape(-1, cfg.CHANNELS, cfg.WINDOW_SIZE)
+        
+        if ns > cfg.NUM_SAMPLES:
+            np.random.seed(42) 
+            indices = np.random.choice(ns, cfg.NUM_SAMPLES, replace=False)
+            norm_data = norm_data[indices]
+        return norm_data
+    except Exception: return None
+
+load_health_data()
+
+# %% [Cell 2] MMD-GAN Architecture & Loss Functions
+def rbf_kernel(x, y, gamma=1.0):
+    x = x.unsqueeze(1)
+    y = y.unsqueeze(0)
+    return torch.exp(-gamma * torch.sum((x - y) ** 2, dim=2))
+
+def mmd_loss_calc(x, y, gamma=1.0):
+    xx = rbf_kernel(x, x, gamma)
+    yy = rbf_kernel(y, y, gamma)
+    xy = rbf_kernel(x, y, gamma)
+    return xx.mean() + yy.mean() - 2 * xy.mean()
+
+class Generator(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Sequential(nn.Linear(cfg.LATENT_DIM, 32 * cfg.N1), nn.LeakyReLU(cfg.ALPHA))
+        self.conv1 = nn.ConvTranspose1d(cfg.N1, cfg.N1, cfg.KERNEL_SIZE, stride=2, padding=cfg.KERNEL_SIZE//2, output_padding=1)
+        self.lrelu1 = nn.LeakyReLU(cfg.ALPHA)
+        self.conv2 = nn.ConvTranspose1d(cfg.N1, cfg.CHANNELS, cfg.KERNEL_SIZE, stride=2, padding=cfg.KERNEL_SIZE//2, output_padding=1)
+        self.tanh = nn.Tanh()
+
+    def forward(self, x):
+        x = self.fc(x).view(-1, cfg.N1, 32)
+        x = self.lrelu1(self.conv1(x))
+        x = self.tanh(self.conv2(x))
+        
+        # 💡 [핵심 방어 코드] 
+        # 만약 수학적 연산 오차로 인해 길이가 128보다 짧게 만들어지면, 빈 공간을 0으로 채워(Padding) 강제로 맞춥니다.
+        if x.size(2) < 128:
+            x = F.pad(x, (0, 128 - x.size(2)))
+            
+        return x[:, :, :128] # 128보다 길면 잘라내고 반환
+
+class Critic(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv1d(cfg.CHANNELS, cfg.N2, cfg.KERNEL_SIZE, stride=cfg.STRIDE, padding=cfg.KERNEL_SIZE//2)
+        self.lrelu1 = nn.LeakyReLU(cfg.ALPHA)
+        self.conv2 = nn.Conv1d(cfg.N2, cfg.N2, cfg.KERNEL_SIZE, stride=cfg.STRIDE, padding=cfg.KERNEL_SIZE//2)
+        self.lrelu2 = nn.LeakyReLU(cfg.ALPHA)
+        self.flatten = nn.Flatten()
+        
+        dummy = torch.zeros(1, cfg.CHANNELS, 128)
+        out = self.conv2(self.lrelu1(self.conv1(dummy)))
+        flat_size = out.view(1, -1).size(1)
+        
+        self.fc = nn.Linear(flat_size, cfg.FEAT_DIM) # 64차원 출력
+
+    def forward(self, x):
+        x = self.lrelu1(self.conv1(x))
+        x = self.lrelu2(self.conv2(x))
+        x = self.flatten(x)
+        return self.fc(x)
+
+print("✅ MMD-GAN Architecture Loaded!")
+
+# %% [추가 Cell] Load Pre-trained Model & Parameters (학습 건너뛰고 분석만 할 때 사용)
+import torch
+import pickle
+import os
+
+print("=== Loading Pre-trained MMD-GAN & Parameters ===")
+
+# 1. 모델 뼈대 준비 (Cell 2가 먼저 실행되어 있어야 함)
+gen = Generator().to(cfg.device)
+critic = Critic().to(cfg.device)
+
+# 2. 학습된 가중치(.pth) 불러오기
+gen_path = os.path.join(cfg.SAVE_DIR, "MMD_Generator_Optimized.pth")
+critic_path = os.path.join(cfg.SAVE_DIR, "MMD_Critic_Optimized.pth")
+
+if os.path.exists(gen_path) and os.path.exists(critic_path):
+    gen.load_state_dict(torch.load(gen_path, map_location=cfg.device))
+    critic.load_state_dict(torch.load(critic_path, map_location=cfg.device))
+    
+    # 평가 모드 전환 (매우 중요! Dropout이나 BatchNorm 오작동 방지)
+    gen.eval()
+    critic.eval()
+    print("✅ MMD-GAN Models loaded successfully!")
+else:
+    print("❌ Error: 저장된 모델 가중치(.pth)를 찾을 수 없습니다. 경로를 확인하세요.")
+
+# 3. 마할라노비스 거리를 계산하기 위한 필수 통계 파라미터(.pkl) 불러오기
+params_path = os.path.join(cfg.SAVE_DIR, "Mahalanobis_Params.pkl")
+
+if os.path.exists(params_path):
+    with open(params_path, 'rb') as f:
+        mahalanobis_params = pickle.load(f)
+        
+    # 글로벌 변수로 복원 (Cell 6, 7에서 그대로 사용할 수 있도록)
+    mu_healthy = mahalanobis_params['mu_healthy']
+    cov_inv = mahalanobis_params['cov_inv']
+    # threshold = mahalanobis_params['threshold'] # 기존 임계값 (원한다면 사용 가능)
+    
+    print("✅ Mahalanobis Parameters loaded successfully!")
+else:
+    print("❌ Error: Mahalanobis_Params.pkl 파일을 찾을 수 없습니다.")
+
+# 4. 데이터 스케일러 복원 (새로운 생 데이터를 전처리할 때 필요)
+scaler_path = os.path.join(cfg.SAVE_DIR, "Scaler_B_Optimized.pkl")
+
+if os.path.exists(scaler_path):
+    with open(scaler_path, 'rb') as f:
+        scaler_B = pickle.load(f)
+    print("✅ Data Scaler loaded successfully!")
+else:
+    print("⚠️ Warning: Scaler_B_Optimized.pkl 파일을 찾을 수 없습니다.")
+
+print("\n🎉 모든 준비 완료! 이제 바로 Cell 6 또는 Cell 7(POD 분석)을 실행할 수 있습니다.")
+
+# %% [Cell 3] Training Optimized MMD-GAN
+# 최적의 파라미터로 모델을 단 1회 집중적으로 학습합니다.
+print("=== Starting MMD-GAN Training ===")
+gen = Generator().to(cfg.device)
+critic = Critic().to(cfg.device)
+
+opt_g = optim.Adam(gen.parameters(), lr=cfg.LR)
+opt_c = optim.Adam(critic.parameters(), lr=cfg.LR)
+
+dataloader = torch.utils.data.DataLoader(
+    torch.utils.data.TensorDataset(torch.FloatTensor(Train_H)), 
+    batch_size=cfg.BATCH_SIZE, shuffle=True, drop_last=True
+)
+
+for epoch in range(cfg.EPOCHS):
+    for (real_data,) in dataloader:
+        real_data = real_data.to(cfg.device)
+        b_size = real_data.size(0)
+        
+        # 1. Critic 학습 (진짜와 가짜 사이의 MMD 거리 최대화)
+        opt_c.zero_grad()
+        z = torch.randn(b_size, cfg.LATENT_DIM).to(cfg.device)
+        fake_data = gen(z)
+        
+        feat_real = critic(real_data)
+        feat_fake = critic(fake_data.detach())
+        c_loss = -mmd_loss_calc(feat_real, feat_fake) 
+        c_loss.backward()
+        opt_c.step()
+        
+        # 2. Generator 학습 (진짜와 가짜 사이의 MMD 거리 최소화)
+        opt_g.zero_grad()
+        feat_fake_g = critic(gen(z))
+        g_loss = mmd_loss_calc(feat_real.detach(), feat_fake_g)
+        g_loss.backward()
+        opt_g.step()
+        
+    if (epoch+1) % 50 == 0:
+        print(f"  Epoch {epoch+1}/{cfg.EPOCHS} | Critic Loss: {c_loss.item():.6f} | Gen Loss: {g_loss.item():.6f}")
+
+print("✅ MMD-GAN Training Complete!")
+
+# %% [Cell 4] Mahalanobis Distance Evaluation & Plotting
+# 학습이 끝난 critic 변수를 그대로 사용하여 시각화를 진행합니다.
+print("=== Calculating Mahalanobis Distances ===")
+critic.eval()
+
+# 1. Train 셋으로 건강한 구름의 기준점 잡기 (기울기 추적 방지)
+with torch.no_grad():
+    feat_h = critic(torch.FloatTensor(Train_H).to(cfg.device)).cpu().numpy()
+    mu_healthy = np.mean(feat_h, axis=0)
+    cov_healthy = np.cov(feat_h, rowvar=False)
+    cov_inv = np.linalg.inv(cov_healthy + 1e-5 * np.eye(cfg.FEAT_DIM))
+
+# 💡 에러 수정: 함수 내부에서 확실하게 기울기 추적을 차단(.detach() 사용)
+def get_mahalanobis_scores(data_array):
+    with torch.no_grad():
+        tensor_data = torch.FloatTensor(data_array).to(cfg.device)
+        # .detach()를 명시적으로 호출하여 메모리 충돌 방지
+        feat = critic(tensor_data).detach().cpu().numpy()
+        diff = feat - mu_healthy
+        mahal_sq = np.sum(np.dot(diff, cov_inv) * diff, axis=1)
+        return np.log(np.sqrt(np.maximum(mahal_sq, 1e-10)))
+
+# 2. Validation 셋으로 PFA=0.02 Threshold (상위 2% 커트라인) 설정
+val_scores = get_mahalanobis_scores(Val_H)
+threshold = np.mean(val_scores) + 2 * np.std(val_scores)
+print(f"   -> 🟢 Mahalanobis Threshold (PFA=0.02): {threshold:.4f}")
+
+# 3. 각 케이스별 검출률(%) 계산
+rates_real, rates_synth = [], []
+
+print("Evaluating Real Damage Data...")
+for case in cfg.DAMAGE_CASES_B:
+    data_d = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data_d is not None:
+        rates_real.append(np.mean(get_mahalanobis_scores(data_d) > threshold) * 100.0)
+
+print("Evaluating Synthetic Damage Data...")
+for di in cfg.SYNTHETIC_DI_STEPS:
+    data_s = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data_s is not None:
+        rates_synth.append(np.mean(get_mahalanobis_scores(data_s) > threshold) * 100.0)
+    else: rates_synth.append(0.0)
+
+# 4. 시각화
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+ax1.plot(cfg.DAMAGE_CASES_B, rates_real, 'r-o', linewidth=2.5, markersize=8, markerfacecolor='white', markeredgewidth=2)
+ax1.axhline(y=2.0, color='gray', linestyle='--', label='False Alarm Rate (2%)')
+ax1.set_title("Optimized MMD-GAN (Real): % Classified as Damage", fontweight='bold')
+ax1.set_xlabel("Damage Case (%)"); ax1.set_ylabel("Detection Rate (%)")
+ax1.set_xticks(cfg.DAMAGE_CASES_B); ax1.set_ylim([0, max(max(rates_real), 10) + 5])
+ax1.grid(True, linestyle=':', alpha=0.7); ax1.legend()
+
+ax2.plot(cfg.SYNTHETIC_DI_STEPS, rates_synth, 'b-s', linewidth=2.5, markersize=6, markerfacecolor='white', markeredgewidth=1.5)
+ax2.axhline(y=2.0, color='gray', linestyle='--', label='False Alarm Rate (2%)')
+ax2.set_title("Optimized MMD-GAN (Synthetic): % Classified as Damage", fontweight='bold')
+ax2.set_xlabel("Input Synthetic DI (0.0 to 1.0)"); ax2.set_ylabel("Detection Rate (%)")
+ax2.set_xticks(np.arange(0.0, 1.1, 0.2)); ax2.set_ylim([0, max(max(rates_synth), 10) + 5])
+ax2.grid(True, linestyle=':', alpha=0.7); ax2.legend()
+
+plt.tight_layout()
+plot_path = os.path.join(cfg.SAVE_DIR, "optimized_mmd_mahalanobis_trend.png")
+plt.savefig(plot_path, dpi=300)
+plt.show()
+print(f"\n✅ 분석 완료! 깔끔하게 분리된 MMD-GAN + 마할라노비스 파이프라인이 정상 작동했습니다.")
+
+# %% [Cell 5] Export Model & Mahalanobis Parameters
+import pickle
+
+print("=== Phase 4: Exporting Models and Parameters ===")
+
+# 1. PyTorch 딥러닝 모델 가중치 저장 (.pth)
+gen_path = os.path.join(cfg.SAVE_DIR, "MMD_Generator_Optimized.pth")
+critic_path = os.path.join(cfg.SAVE_DIR, "MMD_Critic_Optimized.pth")
+
+torch.save(gen.state_dict(), gen_path)
+torch.save(critic.state_dict(), critic_path)
+print(f"✅ Models saved:\n - {gen_path}\n - {critic_path}")
+
+# 2. 마할라노비스 거리를 재기 위한 필수 통계 파라미터 저장 (.pkl)
+mahalanobis_params = {
+    'mu_healthy': mu_healthy,
+    'cov_inv': cov_inv,
+    'threshold': threshold,
+    'feat_dim': cfg.FEAT_DIM
+}
+
+params_path = os.path.join(cfg.SAVE_DIR, "Mahalanobis_Params.pkl")
+with open(params_path, 'wb') as f:
+    pickle.dump(mahalanobis_params, f)
+
+print(f"✅ Mahalanobis Parameters saved:\n - {params_path}")
+
+# 3. 데이터 스케일러 저장 (나중에 새로운 생 데이터가 들어왔을 때 전처리용)
+scaler_path = os.path.join(cfg.SAVE_DIR, "Scaler_B_Optimized.pkl")
+with open(scaler_path, 'wb') as f:
+    pickle.dump(scaler_B, f)
+print(f"✅ Data Scaler saved:\n - {scaler_path}")
+
+print("\n🎉 모든 학습된 모델과 기준 파라미터 추출이 완료되었습니다! 이제 재학습 없이 언제든 꺼내 쓸 수 있습니다.")
+
+# %% [Cell 6] POD Preprocessing: Normality Check & Linear Trend
+import numpy as np
+import matplotlib.pyplot as plt
+import os
+import torch
+from scipy.stats import norm, linregress
+
+print("=== Phase 1: Preparing Data for POD Preprocessing ===")
+
+# 이전에 정의된 함수 재활용 (안전성을 위해 다시 선언)
+def get_mahalanobis_scores(data_array):
+    with torch.no_grad():
+        tensor_data = torch.FloatTensor(data_array).to(cfg.device)
+        feat = critic(tensor_data).detach().cpu().numpy()
+        diff = feat - mu_healthy
+        mahal_sq = np.sum(np.dot(diff, cov_inv) * diff, axis=1)
+        return np.log(np.sqrt(np.maximum(mahal_sq, 1e-10)))
+
+# 타겟 레벨 설정
+target_real_cases = [4, 32, 48]
+target_synth_dis = [0.0, 0.2, 0.5, 0.8]
+
+real_scores_dict = {}
+synth_scores_dict = {}
+
+# 전체 추세선을 위한 배열 초기화
+all_real_x, all_real_y = [], []
+all_synth_x, all_synth_y = [], []
+
+print("Extracting Scores for Real Data...")
+for case in cfg.DAMAGE_CASES_B:
+    data = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data is not None:
+        scores = get_mahalanobis_scores(data)
+        if case in target_real_cases:
+            real_scores_dict[case] = scores
+        all_real_x.extend([case] * len(scores))
+        all_real_y.extend(scores)
+
+print("Extracting Scores for Synthetic Data...")
+for di in cfg.SYNTHETIC_DI_STEPS:
+    data = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data is not None:
+        scores = get_mahalanobis_scores(data)
+        # 타겟 DI 근사치 찾기 (부동소수점 오차 방지)
+        for target in target_synth_dis:
+            if abs(di - target) < 0.01:
+                synth_scores_dict[target] = scores
+        all_synth_x.extend([di] * len(scores))
+        all_synth_y.extend(scores)
+
+print("\n=== Phase 2: Plotting Normal Distributions (Bell Curves) ===")
+fig1, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+# 1. Real Data Bell Curves
+colors_real = ['blue', 'green', 'red']
+for (case, color) in zip(target_real_cases, colors_real):
+    if case in real_scores_dict:
+        scores = real_scores_dict[case]
+        mu, std = norm.fit(scores)
+        
+        # 히스토그램
+        ax1.hist(scores, bins=20, density=True, alpha=0.4, color=color, label=f'Case {case}% (Hist)')
+        
+        # Bell Curve
+        xmin, xmax = ax1.get_xlim()
+        x_axis = np.linspace(xmin, xmax, 100)
+        p = norm.pdf(x_axis, mu, std)
+        ax1.plot(x_axis, p, color=color, linewidth=2.5, label=f'Case {case}% (μ={mu:.2f}, σ={std:.2f})')
+
+ax1.set_title("Real Data: Normal Distribution by Damage Level", fontweight='bold')
+ax1.set_xlabel("Damage Index, â (Log Mahalanobis)")
+ax1.set_ylabel("Density")
+ax1.grid(True, linestyle=':', alpha=0.7)
+ax1.legend()
+
+# 2. Synthetic Data Bell Curves
+colors_synth = ['purple', 'cyan', 'orange', 'brown']
+for (di, color) in zip(target_synth_dis, colors_synth):
+    if di in synth_scores_dict:
+        scores = synth_scores_dict[di]
+        mu, std = norm.fit(scores)
+        
+        ax2.hist(scores, bins=20, density=True, alpha=0.4, color=color, label=f'DI {di:.1f} (Hist)')
+        
+        xmin, xmax = ax2.get_xlim()
+        x_axis = np.linspace(xmin, xmax, 100)
+        p = norm.pdf(x_axis, mu, std)
+        ax2.plot(x_axis, p, color=color, linewidth=2.5, label=f'DI {di:.1f} (μ={mu:.2f}, σ={std:.2f})')
+
+ax2.set_title("Synthetic Data: Normal Distribution by DI", fontweight='bold')
+ax2.set_xlabel("Damage Index, â (Log Mahalanobis)")
+ax2.set_ylabel("Density")
+ax2.grid(True, linestyle=':', alpha=0.7)
+ax2.legend()
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "POD_BellCurves.png"), dpi=300)
+plt.show()
+
+print("\n=== Phase 3: Plotting a vs a_hat Trend Lines ===")
+fig2, (ax3, ax4) = plt.subplots(1, 2, figsize=(16, 6))
+
+# 3. Real Data Trend Line
+all_real_x = np.array(all_real_x)
+all_real_y = np.array(all_real_y)
+slope_r, intercept_r, r_val_r, p_val_r, std_err_r = linregress(all_real_x, all_real_y)
+
+ax3.scatter(all_real_x, all_real_y, alpha=0.1, color='red', s=10, label='Individual Samples')
+x_vals_r = np.array([min(all_real_x), max(all_real_x)])
+ax3.plot(x_vals_r, slope_r * x_vals_r + intercept_r, 'k--', linewidth=2.5, label=f'Trend: y={slope_r:.4f}x + {intercept_r:.2f} ($R^2$={r_val_r**2:.2f})')
+
+ax3.set_title("Real Data: â vs a Scatter & Trend", fontweight='bold')
+ax3.set_xlabel("Damage Case, a (%)")
+ax3.set_ylabel("Damage Index, â (Log Mahalanobis)")
+ax3.grid(True, linestyle=':', alpha=0.7)
+ax3.legend()
+
+# 4. Synthetic Data Trend Line
+all_synth_x = np.array(all_synth_x)
+all_synth_y = np.array(all_synth_y)
+slope_s, intercept_s, r_val_s, p_val_s, std_err_s = linregress(all_synth_x, all_synth_y)
+
+ax4.scatter(all_synth_x, all_synth_y, alpha=0.05, color='blue', s=10, label='Individual Samples')
+x_vals_s = np.array([min(all_synth_x), max(all_synth_x)])
+ax4.plot(x_vals_s, slope_s * x_vals_s + intercept_s, 'k--', linewidth=2.5, label=f'Trend: y={slope_s:.4f}x + {intercept_s:.2f} ($R^2$={r_val_s**2:.2f})')
+
+ax4.set_title("Synthetic Data: â vs a Scatter & Trend", fontweight='bold')
+ax4.set_xlabel("Input Synthetic DI, a")
+ax4.set_ylabel("Damage Index, â (Log Mahalanobis)")
+ax4.grid(True, linestyle=':', alpha=0.7)
+ax4.legend()
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "POD_TrendLines.png"), dpi=300)
+plt.show()
+
+print("✅ POD 전처리 검증 완료! 두 장의 그래프가 성공적으로 생성되었습니다.")
+
+
+# %% [Cell 7] Final POD Pipeline: Scatter MLE & Bootstrapped POD Curves
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import minimize
+from scipy.stats import norm, linregress
+import os
+import torch
+from tqdm import tqdm
+
+print("=== Phase 1: Universal Threshold (a_th) & X-Axis Mapping ===")
+critic.eval()
+def get_a_hat_scores(data_array):
+    with torch.no_grad():
+        tensor_data = torch.FloatTensor(data_array).to(cfg.device)
+        feat = critic(tensor_data).detach().cpu().numpy()
+        diff = feat - mu_healthy
+        mahal_sq = np.sum(np.dot(diff, cov_inv) * diff, axis=1)
+        return np.log(np.sqrt(np.maximum(mahal_sq, 1e-10)))
+
+# 단일 통일 임계값 (구조물 B의 실제 정상 노이즈 기준)
+a_hat_val_h = get_a_hat_scores(Val_H)
+a_th_real = np.percentile(a_hat_val_h, 98)
+
+# 합성 데이터 스케일 매핑 (DI 0~1.0 -> 0~100%)
+all_synth_x_mapped = np.array(all_synth_x) * 100.0
+
+print("\n=== Phase 2: Heteroscedastic MLE Optimization ===")
+def mll_loss(params, x, y, a_th):
+    b0, b1, tau0, tau1 = params
+    mu = b0 + b1 * x
+    tau = np.maximum(tau0 + tau1 * x, 1e-5)
+    censored = y <= a_th
+    uncensored = y > a_th
+    
+    ll_uncensored = norm.logpdf(y[uncensored], loc=mu[uncensored], scale=tau[uncensored])
+    ll_censored = norm.logcdf(a_th, loc=mu[censored], scale=tau[censored])
+    return -(np.sum(ll_uncensored) + np.sum(ll_censored))
+
+def fit_mle_pod(x_data, y_data, a_th):
+    slope, intercept, _, _, _ = linregress(x_data, y_data)
+    init_params = [intercept, slope, np.std(y_data), 0.0]
+    bounds = [(None, None), (None, None), (1e-3, None), (0.0, None)]
+    res = minimize(mll_loss, init_params, args=(x_data, y_data, a_th), bounds=bounds, method='L-BFGS-B')
+    return res.x, res.success
+
+params_r, success_r = fit_mle_pod(np.array(all_real_x), np.array(all_real_y), a_th_real)
+params_s, success_s = fit_mle_pod(all_synth_x_mapped, np.array(all_synth_y), a_th_real)
+
+print("\n=== Phase 2.5: Plotting MLE Trend, Scatter, and Universal Threshold ===")
+# 누락되었던 산점도 시각화 블록 복구 (스케일 매핑 반영)
+fig_scatter, (ax_s1, ax_s2) = plt.subplots(1, 2, figsize=(16, 6))
+
+def plot_mle_scatter(ax, x_data, y_data, params, a_th, title, xlabel, x_limit):
+    b0, b1, t0, t1 = params
+    ax.scatter(x_data, y_data, alpha=0.15, color='gray', s=15, label='Actual Data Points')
+    
+    x_range = np.linspace(0, x_limit, 100)
+    mu_y = b0 + b1 * x_range
+    tau_y = np.maximum(t0 + t1 * x_range, 1e-5)
+    
+    ax.plot(x_range, mu_y, 'k-', linewidth=2.5, label=f'MLE Mean ($\mu = {b0:.2f} + {b1:.4f}a$)')
+    ax.plot(x_range, mu_y + 2*tau_y, 'k--', linewidth=1.5, alpha=0.7, label='$\pm 2\sigma$ Boundary')
+    ax.plot(x_range, mu_y - 2*tau_y, 'k--', linewidth=1.5, alpha=0.7)
+    ax.fill_between(x_range, mu_y - 2*tau_y, mu_y + 2*tau_y, color='gray', alpha=0.1)
+    
+    ax.axhline(y=a_th, color='red', linestyle='-', linewidth=2.5, label=f'Universal Threshold ({a_th:.2f})')
+    ax.fill_between(x_range, ax.get_ylim()[0], a_th, color='red', alpha=0.05, label='Miss Zone (Censored)')
+    
+    ax.set_title(title, fontweight='bold')
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Damage Index, $\hat{a}$ (Log Mahalanobis)")
+    ax.set_xlim([0, x_limit])
+    ax.grid(True, linestyle=':', alpha=0.7)
+    ax.legend(loc='upper left')
+
+# X축 한계값을 50%와 100%로 지정하여 시각화
+plot_mle_scatter(ax_s1, np.array(all_real_x), np.array(all_real_y), params_r, a_th_real, 
+                 "Real Data: Heteroscedastic MLE & Threshold", "Damage Case, $a$ (%)", 50)
+plot_mle_scatter(ax_s2, all_synth_x_mapped, np.array(all_synth_y), params_s, a_th_real, 
+                 "Synthetic Data: Heteroscedastic MLE & Threshold", "Mapped Synthetic Damage, $a$ (%)", 100)
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "Scatter_MLE_UniversalThreshold_Scaled.png"), dpi=300)
+plt.show()
+
+print("\n=== Phase 3: Robust LCB Calculation via Bootstrapping ===")
+def calculate_pod_bootstrap(x_data, y_data, a_th, x_range, n_boot=300):
+    n = len(x_data)
+    boot_pods = []
+    
+    for _ in tqdm(range(n_boot), desc="Bootstrapping LCB"):
+        idx = np.random.choice(n, n, replace=True)
+        x_b, y_b = x_data[idx], y_data[idx]
+        
+        params_b, success_b = fit_mle_pod(x_b, y_b, a_th)
+        if success_b:
+            b0, b1, t0, t1 = params_b
+            mu = b0 + b1 * x_range
+            tau = np.maximum(t0 + t1 * x_range, 1e-5)
+            pod_b = norm.cdf((mu - a_th) / tau)
+            boot_pods.append(pod_b)
+            
+    boot_pods = np.array(boot_pods)
+    pod_lcb = np.percentile(boot_pods, 5, axis=0) 
+    return pod_lcb
+
+def get_mean_pod(x_range, params, a_th):
+    b0, b1, t0, t1 = params
+    mu = b0 + b1 * x_range
+    tau = np.maximum(t0 + t1 * x_range, 1e-5)
+    return norm.cdf((mu - a_th) / tau)
+
+x_range_r = np.linspace(0, 50, 200)   
+x_range_s = np.linspace(0, 100, 200)  
+
+pod_mean_r = get_mean_pod(x_range_r, params_r, a_th_real)
+pod_lcb_r = calculate_pod_bootstrap(np.array(all_real_x), np.array(all_real_y), a_th_real, x_range_r)
+
+pod_mean_s = get_mean_pod(x_range_s, params_s, a_th_real)
+pod_lcb_s = calculate_pod_bootstrap(all_synth_x_mapped, np.array(all_synth_y), a_th_real, x_range_s)
+
+a_90_r = x_range_r[np.argmax(pod_mean_r >= 0.9)] if np.any(pod_mean_r >= 0.9) else np.nan
+a_90_s = x_range_s[np.argmax(pod_mean_s >= 0.9)] if np.any(pod_mean_s >= 0.9) else np.nan
+
+print("\n=== Phase 4: Plotting Separated POD Curves ===")
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+ax1.plot(x_range_r, pod_mean_r, 'r-', linewidth=3, label=f'Mean POD ($a_{{r,90}}$={a_90_r:.1f}%)')
+ax1.plot(x_range_r, pod_lcb_r, 'r--', linewidth=2, label='95% Lower Confidence Bound')
+ax1.axhline(y=0.9, color='k', linestyle=':', linewidth=2, label='90% Target')
+ax1.set_title("Real Data: POD Curve (Actual Damage)", fontweight='bold')
+ax1.set_xlabel("Damage Case, $a$ (%)")
+ax1.set_ylabel("Probability of Detection (POD)")
+ax1.set_ylim([0, 1.05])
+ax1.set_xlim([0, 50])
+ax1.grid(True, linestyle=':', alpha=0.7)
+ax1.legend(loc='lower right')
+
+ax2.plot(x_range_s, pod_mean_s, 'b-', linewidth=3, label=f'Mean POD ($a_{{g,90}}$={a_90_s:.1f}%)')
+ax2.plot(x_range_s, pod_lcb_s, 'b--', linewidth=2, label='95% Lower Confidence Bound')
+ax2.axhline(y=0.9, color='k', linestyle=':', linewidth=2, label='90% Target')
+ax2.set_title("Synthetic Data: POD Curve (Generated Damage)", fontweight='bold')
+ax2.set_xlabel("Mapped Synthetic Damage, $a$ (%)")
+ax2.set_ylabel("Probability of Detection (POD)")
+ax2.set_ylim([0, 1.05])
+ax2.set_xlim([0, 100])
+ax2.grid(True, linestyle=':', alpha=0.7)
+ax2.legend(loc='lower right')
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "POD_Separated_Scaled_Bootstrap.png"), dpi=300)
+plt.show()
+
+print(f"✅ 연산 완료! 스케일이 맞춰진 상태에서 a_r_90 = {a_90_r:.2f}%, a_g_90 = {a_90_s:.2f}% 입니다.")
+
+# %% [Cell 8] Sequential Waveform & Mahalanobis Distance Verification
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import os
+
+print("=== Extracting Sequential Data for Visual Verification ===")
+
+# 시계열 연속성을 유지하기 위한 전용 데이터 로더 (무작위 셔플 제거)
+def load_sequential_data(path, scaler, is_synth=False, num_samples=500):
+    try:
+        if is_synth: 
+            data = np.loadtxt(path, delimiter='\t').T 
+        else:
+            raw = [float(line.split()[1]) for line in open(path, 'r') if len(line.split()) >= 2]
+            data = np.array(raw, dtype=np.float32).reshape(8, -1)
+            
+        ns = data.shape[1] // cfg.WINDOW_SIZE
+        if ns == 0: return None
+        data = data[:, :ns * cfg.WINDOW_SIZE]
+        
+        # 1. 윈도우 형태로 변환
+        reshaped = data.reshape(8, ns, cfg.WINDOW_SIZE).transpose(1, 0, 2).reshape(ns, -1)
+        
+        # 2. 스케일링 적용
+        norm_data = (scaler.transform(reshaped) * 2.0) - 1.0 
+        norm_data = norm_data.reshape(-1, 8, cfg.WINDOW_SIZE)
+        
+        # 3. 💡 [핵심] 무작위 셔플 없이, 시간 순서대로 첫 num_samples 개만 추출
+        sequential_data = norm_data[:num_samples]
+        return sequential_data
+        
+    except Exception as e: 
+        print(f"Error loading {path}: {e}")
+        return None
+
+# 1. Healthy Data (연속된 초기 500개)
+# 주의: Val_H는 이미 앞선 코드에서 섞였으므로, 원본 파일에서 다시 연속으로 불러옵니다.
+health_seq_data = load_sequential_data(os.path.join(cfg.DIR_B_RAW, cfg.FILE_B), scaler_B)
+health_scores = get_a_hat_scores(health_seq_data)
+
+# 2. Real Damage Data 48% (연속된 초기 500개)
+real_48_seq_data = load_sequential_data(os.path.join(cfg.DIR_B_RAW, "D3_48_1.txt"), scaler_B, is_synth=False)
+real_48_scores = get_a_hat_scores(real_48_seq_data)
+
+# 3. Synthetic Damage Data DI 0.50 (연속된 초기 500개)
+synth_50_seq_data = load_sequential_data(os.path.join(cfg.SYNTH_DATA_DIR, "Synthetic_B_DI_0.50.txt"), scaler_B, is_synth=True)
+synth_50_scores = get_a_hat_scores(synth_50_seq_data)
+
+print("✅ Sequential Data extraction complete. Plotting...")
+
+fig, axes = plt.subplots(3, 2, figsize=(16, 12))
+datasets = [
+    ("1. Healthy Data (Sequential)", health_seq_data, health_scores),
+    ("2. Real Damage (Case 48%)", real_48_seq_data, real_48_scores),
+    ("3. Synthetic Damage (DI 0.50)", synth_50_seq_data, synth_50_scores)
+]
+
+max_score = max(max(health_scores), max(real_48_scores), max(synth_50_scores))
+
+for i, (name, data, scores) in enumerate(datasets):
+    if data is None: continue
+        
+    # --- [Left Column] 연속 파형 시각화 ---
+    ax_wave = axes[i, 0]
+    
+    # 시간 순서대로 연결된 첫 5개의 윈도우(총 128 * 5 = 640 스텝)를 하나로 이어 붙여서 진짜 연속 파형을 그립니다.
+    continuous_wave = data[:5, 0, :].flatten() 
+    
+    ax_wave.plot(continuous_wave, color='navy', linewidth=1.2)
+    ax_wave.set_title(f"{name}: Continuous Waveform (Ch 0, First 640 steps)", fontweight='bold')
+    ax_wave.set_xlabel("Sequential Time Step")
+    ax_wave.set_ylabel("Normalized Acceleration")
+    ax_wave.set_ylim([-1.1, 1.1]) 
+    ax_wave.grid(True, linestyle=':', alpha=0.7)
+    
+    # 윈도우(128 스텝) 구분선 추가
+    for w in range(1, 5):
+        ax_wave.axvline(x=w*128, color='gray', linestyle='--', alpha=0.5)
+    
+    # --- [Right Column] 마할라노비스 거리 500개 산점도 ---
+    ax_dist = axes[i, 1]
+    ax_dist.scatter(range(len(scores)), scores, alpha=0.6, color='dimgray', s=15, label='Window Distance')
+    
+    ax_dist.axhline(y=a_th_real, color='red', linestyle='-', linewidth=2.5, label=f'Threshold ({a_th_real:.2f})')
+    ax_dist.fill_between(range(len(scores)), 0, a_th_real, color='red', alpha=0.05, label='Healthy Zone')
+    
+    ax_dist.set_title(f"{name}: Distances over Time (500 Windows)", fontweight='bold')
+    ax_dist.set_xlabel("Sequential Window Index")
+    ax_dist.set_ylabel("Distance, $\hat{a}$")
+    ax_dist.set_ylim([0, max_score + 0.5]) 
+    ax_dist.grid(True, linestyle=':', alpha=0.7)
+    ax_dist.legend(loc='upper right', fontsize=9)
+
+plt.tight_layout()
+plot_path = os.path.join(cfg.SAVE_DIR, "Sequential_Waveform_Verification.png")
+plt.savefig(plot_path, dpi=300)
+plt.show()
+
+print(f"✅ 시각화 완료! 저장 위치: {plot_path}")
+# %% [Cell 9] New Directory & Kurtosis-based DI X-Axis Mapping
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+from scipy.stats import kurtosis
+
+print("=== Phase 1: Setting up New Workspace & Baseline Kurtosis ===")
+
+cfg.SAVE_DIR_NEW = r"E:\2ndstructuredata\Code_24_Kurtosis_POD"
+if not os.path.exists(cfg.SAVE_DIR_NEW): 
+    os.makedirs(cfg.SAVE_DIR_NEW)
+print(f"✅ 새로운 작업 폴더가 생성되었습니다: {cfg.SAVE_DIR_NEW}")
+
+# 1. 건강한 기준 데이터(Val_H)의 첨도 베이스라인 추출
+# Val_H shape: (500, 8, 128) -> 각 윈도우(128)의 첨도를 구함 (fisher=False 적용)
+healthy_kurt = kurtosis(Val_H, axis=2, fisher=False) # shape: (500, 8)
+
+# 채널별 상위 95% 첨도 값 추출 (Code_9의 로직과 완벽히 동일)
+base_kurt_95 = np.percentile(healthy_kurt, 95, axis=0) # shape: (8,)
+
+def calculate_kurtosis_di(data_array):
+    """
+    데이터 배열(samples, 8, 128)을 받아 Code_9과 동일한 첨도 DI를 계산합니다.
+    """
+    # 1. 각 윈도우(128)의 첨도 계산
+    kurt = kurtosis(data_array, axis=2, fisher=False)
+    
+    # 2. 채널별 상위 95% 첨도 값 추출
+    kurt_95 = np.percentile(kurt, 95, axis=0)
+    
+    # 3. 건강한 베이스라인과의 절대 오차 평균 (DI 정의)
+    di_list = np.abs(kurt_95 - base_kurt_95)
+    return np.mean(di_list)
+
+print("\n=== Phase 2: Real Damage -> Kurtosis DI Mapping ===")
+# 2. 실제 손상 데이터의 새로운 X축 매핑
+real_kurt_x = []
+real_cases = cfg.DAMAGE_CASES_B
+
+for case in real_cases:
+    data = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data is not None:
+        kurt_di = calculate_kurtosis_di(data)
+        real_kurt_x.append(kurt_di)
+        print(f" Real Case {case:2d}% -> 첨도 DI (New X): {kurt_di:.4f}")
+
+print("\n=== Phase 3: Synthetic Damage -> Kurtosis DI Mapping ===")
+# 3. 합성 손상 데이터의 새로운 X축 매핑
+synth_kurt_x = []
+synth_dis = cfg.SYNTHETIC_DI_STEPS
+
+for di in synth_dis:
+    data = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data is not None:
+        kurt_di = calculate_kurtosis_di(data)
+        synth_kurt_x.append(kurt_di)
+        print(f" Synth Input DI {di:.2f} -> 첨도 DI (New X): {kurt_di:.4f}")
+
+print("\n=== Phase 4: Plotting Mapping Trends ===")
+# 4. 매핑 결과 시각화
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5))
+
+# 실제 데이터 매핑 그래프
+ax1.plot(real_cases, real_kurt_x, 'r-o', linewidth=2.5, markersize=8)
+ax1.set_title("Real Damage: Original Case vs Kurtosis DI", fontweight='bold')
+ax1.set_xlabel("Original Damage Case (%)")
+ax1.set_ylabel("Extracted Kurtosis DI (New X-axis)")
+ax1.grid(True, linestyle=':', alpha=0.7)
+
+# 합성 데이터 매핑 그래프
+ax2.plot(synth_dis, synth_kurt_x, 'b-s', linewidth=2.5, markersize=8)
+ax2.plot(synth_dis, synth_dis, 'k--', alpha=0.5, label='Ideal 1:1 Line') # 이상적인 1:1 라인 비교
+ax2.set_title("Synthetic Damage: Input DI vs Extracted Kurtosis DI", fontweight='bold')
+ax2.set_xlabel("Original Input DI")
+ax2.set_ylabel("Extracted Kurtosis DI (New X-axis)")
+ax2.legend()
+ax2.grid(True, linestyle=':', alpha=0.7)
+
+plt.tight_layout()
+mapping_plot_path = os.path.join(cfg.SAVE_DIR_NEW, "Kurtosis_DI_Mapping_Trend.png")
+plt.savefig(mapping_plot_path, dpi=300)
+plt.show()
+
+print(f"\n✅ 매핑 완료! 잔차 에너지가 아닌 '첨도 기반 DI'로 공통된 X축을 확보했습니다.")
+# %% [Cell 10-B] Litmus Test (Restricted to 0~48% Interpolation Zone)
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+
+print("=== Phase 1: Setting up Feature Extraction Engine ===")
+base_wave = np.mean(Val_H, axis=0) # shape: (8, 128)
+
+def extract_all_features(data):
+    # 1. 파고율
+    rms = np.sqrt(np.mean(data**2, axis=2))
+    peak = np.max(np.abs(data), axis=2)
+    cf = np.mean(peak / (rms + 1e-10))
+    # 2. 영점 교차율
+    zcr = np.mean(np.sum(np.abs(np.diff(data > 0, axis=2)), axis=2))
+    # --- 주파수 도메인 ---
+    freqs = np.fft.rfftfreq(cfg.WINDOW_SIZE)
+    fft_mag = np.abs(np.fft.rfft(data, axis=2))
+    fft_sum = np.sum(fft_mag, axis=2) + 1e-10
+    # 3. 주파수 무게중심
+    centroid = np.mean(np.sum(freqs * fft_mag, axis=2) / fft_sum)
+    # 4. 고주파 에너지 비율
+    half_idx = len(freqs) // 2
+    hf_ratio = np.mean(np.sum(fft_mag[:, :, half_idx:], axis=2) / fft_sum)
+    # 5. 스펙트럴 엔트로피
+    p_norm = fft_mag / np.expand_dims(fft_sum, axis=2)
+    entropy = np.mean(-np.sum(p_norm * np.log2(p_norm + 1e-10), axis=2))
+    # 6. 상호 상관계수 거리
+    data_centered = data - np.mean(data, axis=2, keepdims=True)
+    base_centered = base_wave - np.mean(base_wave, axis=1, keepdims=True)
+    num = np.sum(data_centered * base_centered, axis=2)
+    den = np.sqrt(np.sum(data_centered**2, axis=2) * np.sum(base_centered**2, axis=1))
+    corr = num / (den + 1e-10)
+    corr_dist = np.mean(1 - corr) 
+
+    return cf, zcr, centroid, hf_ratio, entropy, corr_dist
+
+print("\n=== Phase 2: Extracting Real Data (up to 48%) ===")
+real_features = { 'cf':[], 'zcr':[], 'centroid':[], 'hf_ratio':[], 'entropy':[], 'corr_dist':[] }
+real_cases = cfg.DAMAGE_CASES_B # [4, 8, ... 48]
+real_x_axis = np.array(real_cases)
+
+for case in real_cases:
+    data = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data is not None:
+        f_vals = extract_all_features(data)
+        for idx, key in enumerate(real_features.keys()):
+            real_features[key].append(f_vals[idx])
+
+print("\n=== Phase 3: Extracting Synthetic Data (Restricted up to DI 0.48) ===")
+synth_features = { 'cf':[], 'zcr':[], 'centroid':[], 'hf_ratio':[], 'entropy':[], 'corr_dist':[] }
+
+# 💡 핵심 수정: DI 0.48 이하만 필터링 (부동소수점 오차 방지를 위해 0.481 사용)
+synth_dis_truncated = [di for di in cfg.SYNTHETIC_DI_STEPS if di <= 0.481]
+synth_x_axis = np.array(synth_dis_truncated) * 100.0 # X축을 0~48% 스케일로 매핑
+
+for di in synth_dis_truncated:
+    data = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data is not None:
+        f_vals = extract_all_features(data)
+        for idx, key in enumerate(synth_features.keys()):
+            synth_features[key].append(f_vals[idx])
+
+print("\n=== Phase 4: Plotting the Truncated Results ===")
+feature_titles = [
+    ('Crest Factor', 'cf'), ('Zero-Crossing Rate', 'zcr'), 
+    ('Spectral Centroid', 'centroid'), ('High-Freq Ratio', 'hf_ratio'), 
+    ('Spectral Entropy', 'entropy'), ('Correlation Distance (1-r)', 'corr_dist')
+]
+
+fig, axes = plt.subplots(3, 2, figsize=(16, 15))
+axes = axes.flatten()
+
+for i, (title, key) in enumerate(feature_titles):
+    ax = axes[i]
+    
+    r_vals = np.array(real_features[key])
+    s_vals = np.array(synth_features[key])
+    
+    # 두 데이터가 완전히 동일한 0~50 X축 위에서 겹쳐서 그려집니다.
+    ax.plot(real_x_axis, r_vals, 'r-o', linewidth=2.5, label='Real Data (4~48%)')
+    ax.plot(synth_x_axis, s_vals, 'b-s', linewidth=2.5, alpha=0.8, label='Synthetic Data (DI 0~0.48)')
+    
+    ax.set_title(f"[{i+1}] {title} (Interpolation Zone)", fontweight='bold', fontsize=12)
+    ax.set_xlabel("Damage Scale (%)")
+    ax.set_ylabel("Feature Value")
+    ax.set_xlim([0, 50])
+    ax.grid(True, linestyle=':', alpha=0.7)
+    ax.legend()
+
+plt.tight_layout()
+litmus_plot_path = os.path.join(cfg.SAVE_DIR_NEW, "Physical_Feature_Litmus_Test_Truncated.png")
+plt.savefig(litmus_plot_path, dpi=300)
+plt.show()
+
+print(f"\n✅ 48% 제한 구간 테스트 완료! 외삽 구간을 잘라냈을 때, 두 선의 물리적 추세가 일치하기 시작하는지 확인해 보세요.")
+# %% [Cell 10 1.0 ] Comprehensive Physical Feature Litmus Test
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+
+print("=== Phase 1: Setting up Feature Extraction Engine ===")
+
+# 건강한 기준 파형 (상관도 계산용)
+base_wave = np.mean(Val_H, axis=0) # shape: (8, 128)
+
+def extract_all_features(data):
+    """
+    (N, 8, 128) 형태의 데이터를 받아 6가지 물리적 지표의 평균값을 반환합니다.
+    """
+    # 1. 파고율 (Crest Factor)
+    rms = np.sqrt(np.mean(data**2, axis=2))
+    peak = np.max(np.abs(data), axis=2)
+    cf = np.mean(peak / (rms + 1e-10))
+
+    # 2. 영점 교차율 (Zero-Crossing Rate)
+    zcr = np.mean(np.sum(np.abs(np.diff(data > 0, axis=2)), axis=2))
+
+    # --- 주파수 도메인 (FFT) ---
+    freqs = np.fft.rfftfreq(cfg.WINDOW_SIZE)
+    fft_mag = np.abs(np.fft.rfft(data, axis=2))
+    fft_sum = np.sum(fft_mag, axis=2) + 1e-10
+    
+    # 3. 주파수 무게중심 (Spectral Centroid)
+    centroid = np.mean(np.sum(freqs * fft_mag, axis=2) / fft_sum)
+
+    # 4. 고주파 에너지 비율 (High-Frequency Ratio - 상위 50% 대역)
+    half_idx = len(freqs) // 2
+    hf_ratio = np.mean(np.sum(fft_mag[:, :, half_idx:], axis=2) / fft_sum)
+
+    # 5. 스펙트럴 엔트로피 (Spectral Entropy)
+    p_norm = fft_mag / np.expand_dims(fft_sum, axis=2)
+    entropy = np.mean(-np.sum(p_norm * np.log2(p_norm + 1e-10), axis=2))
+
+    # 6. 상호 상관계수 거리 (1 - Pearson Correlation)
+    data_centered = data - np.mean(data, axis=2, keepdims=True)
+    base_centered = base_wave - np.mean(base_wave, axis=1, keepdims=True)
+    
+    num = np.sum(data_centered * base_centered, axis=2)
+    den = np.sqrt(np.sum(data_centered**2, axis=2) * np.sum(base_centered**2, axis=1))
+    corr = num / (den + 1e-10)
+    corr_dist = np.mean(1 - corr) # 1에 가까울수록 기준 파형과 모양이 다름
+
+    return cf, zcr, centroid, hf_ratio, entropy, corr_dist
+
+print("\n=== Phase 2: Extracting Features from Real Data ===")
+real_features = { 'cf':[], 'zcr':[], 'centroid':[], 'hf_ratio':[], 'entropy':[], 'corr_dist':[] }
+real_cases = cfg.DAMAGE_CASES_B
+
+for case in real_cases:
+    data = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data is not None:
+        f_vals = extract_all_features(data)
+        for idx, key in enumerate(real_features.keys()):
+            real_features[key].append(f_vals[idx])
+
+print("\n=== Phase 3: Extracting Features from Synthetic Data ===")
+synth_features = { 'cf':[], 'zcr':[], 'centroid':[], 'hf_ratio':[], 'entropy':[], 'corr_dist':[] }
+synth_dis = cfg.SYNTHETIC_DI_STEPS
+
+for di in synth_dis:
+    data = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data is not None:
+        f_vals = extract_all_features(data)
+        for idx, key in enumerate(synth_features.keys()):
+            synth_features[key].append(f_vals[idx])
+
+print("\n=== Phase 4: Plotting the Litmus Test Results ===")
+# 추세 비교를 위해 X축을 0~1.0(진행률)로 정규화
+real_x_norm = np.array(real_cases) / max(real_cases)
+synth_x_norm = np.array(synth_dis) / max(synth_dis)
+
+feature_titles = [
+    ('Crest Factor', 'cf'), ('Zero-Crossing Rate', 'zcr'), 
+    ('Spectral Centroid', 'centroid'), ('High-Freq Ratio', 'hf_ratio'), 
+    ('Spectral Entropy', 'entropy'), ('Correlation Distance (1-r)', 'corr_dist')
+]
+
+fig, axes = plt.subplots(3, 2, figsize=(16, 15))
+axes = axes.flatten()
+
+for i, (title, key) in enumerate(feature_titles):
+    ax = axes[i]
+    
+    # 두 선의 Y축 스케일이 다를 수 있으므로, 시작점을 0으로 맞춰서 증감 추세만 명확히 비교 (Min-Max 정규화 대신 상대적 변화량)
+    r_vals = np.array(real_features[key])
+    s_vals = np.array(synth_features[key])
+    
+    ax.plot(real_x_norm, r_vals, 'r-o', linewidth=2, label='Real Data Trend')
+    ax.plot(synth_x_norm, s_vals, 'b-s', linewidth=2, label='Synthetic Data Trend')
+    
+    ax.set_title(f"[{i+1}] {title}", fontweight='bold', fontsize=12)
+    ax.set_xlabel("Normalized Damage Severity (0 to 1.0)")
+    ax.set_ylabel("Feature Value")
+    ax.grid(True, linestyle=':', alpha=0.7)
+    ax.legend()
+
+plt.tight_layout()
+litmus_plot_path = os.path.join(cfg.SAVE_DIR_NEW, "Physical_Feature_Litmus_Test.png")
+plt.savefig(litmus_plot_path, dpi=300)
+plt.show()
+
+print(f"\n✅ 리트머스 테스트 완료! 6개의 그래프 중 빨간 선과 파란 선이 모두 일관되게 우상향하는 '성배(Holy Grail)' 지표가 있는지 확인해 보세요.")
+# %% [Cell extra] New Directory & Residual Energy X-Axis Mapping
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+
+print("=== Phase 1: Setting up New Workspace ===")
+
+# 1. 새로운 저장 폴더 생성 (X축 통일 및 앙상블 작업용)
+cfg.SAVE_DIR_NEW = r"E:\2ndstructuredata\Code_24_ResidualEnergy_POD"
+if not os.path.exists(cfg.SAVE_DIR_NEW): 
+    os.makedirs(cfg.SAVE_DIR_NEW)
+
+print(f"✅ 새로운 작업 폴더가 생성/연결되었습니다: {cfg.SAVE_DIR_NEW}")
+
+# 2. 건강한 기준 신호(Baseline Signal) 도출
+# Val_H (500, 8, 128)의 평균을 구하여 절대적인 건강 상태의 파형을 만듭니다.
+baseline_healthy = np.mean(Val_H, axis=0) # shape: (8, 128)
+
+def calculate_residual_energy(data_array):
+    """
+    데이터 배열(samples, 8, 128)을 받아 잔차 에너지를 계산합니다.
+    """
+    # 잔차 = 손상 신호 - 건강한 기준 신호
+    residuals = data_array - baseline_healthy
+    
+    # 에너지 = 잔차 제곱의 합 (채널과 윈도우 길이에 대해 모두 합산)
+    energies = np.sum(residuals**2, axis=(1, 2))
+    
+    # 교수님 제안에 따라 500개 샘플 에너지의 평균(Mean)을 대푯값으로 반환
+    return np.mean(energies)
+
+print("\n=== Phase 2: Real Damage -> Residual Energy Mapping ===")
+# 3. 실제 손상 데이터의 새로운 X축 매핑
+real_residual_x = []
+real_cases = cfg.DAMAGE_CASES_B
+
+for case in real_cases:
+    data = load_damage_data(os.path.join(cfg.DIR_B_RAW, f"D3_{case}_1.txt"), is_synth=False)
+    if data is not None:
+        energy = calculate_residual_energy(data)
+        real_residual_x.append(energy)
+        print(f" Real Case {case:2d}% -> 잔차 에너지(New X): {energy:.4f}")
+
+print("\n=== Phase 3: Synthetic Damage -> Residual Energy Mapping ===")
+# 4. 합성 손상 데이터의 새로운 X축 매핑
+synth_residual_x = []
+synth_dis = cfg.SYNTHETIC_DI_STEPS
+
+for di in synth_dis:
+    data = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, f"Synthetic_B_DI_{di:.2f}.txt"), is_synth=True)
+    if data is not None:
+        energy = calculate_residual_energy(data)
+        synth_residual_x.append(energy)
+        print(f" Synth DI {di:.2f} -> 잔차 에너지(New X): {energy:.4f}")
+
+print("\n=== Phase 4: Plotting Mapping Trends ===")
+# 5. 매핑 결과 시각화 (새로운 X축이 기존 라벨과 비례하는지 검증)
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5))
+
+# 실제 데이터 매핑 그래프
+ax1.plot(real_cases, real_residual_x, 'r-o', linewidth=2.5, markersize=8)
+ax1.set_title("Real Damage: Original Case vs Residual Energy", fontweight='bold')
+ax1.set_xlabel("Original Damage Case (%)")
+ax1.set_ylabel("Residual Energy (New Common X-axis)")
+ax1.grid(True, linestyle=':', alpha=0.7)
+
+# 합성 데이터 매핑 그래프
+ax2.plot(synth_dis, synth_residual_x, 'b-s', linewidth=2.5, markersize=8)
+ax2.set_title("Synthetic Damage: Input DI vs Residual Energy", fontweight='bold')
+ax2.set_xlabel("Original Input DI")
+ax2.set_ylabel("Residual Energy (New Common X-axis)")
+ax2.grid(True, linestyle=':', alpha=0.7)
+
+plt.tight_layout()
+mapping_plot_path = os.path.join(cfg.SAVE_DIR_NEW, "Residual_Energy_Mapping_Trend.png")
+plt.savefig(mapping_plot_path, dpi=300)
+plt.show()
+
+print(f"\n✅ 매핑 완료! 이제 두 데이터 셋 모두 '잔차 에너지'라는 공통된 절대 X축을 갖게 되었습니다.")
+# %% [Cell extra] Final POD Curve & Confidence Interval Calculation (Independent Thresholds)
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.stats import linregress, norm
+import os
+import torch
+
+print("=== Phase 1: Setting Independent Thresholds (a_th) ===")
+
+critic.eval()
+def get_a_hat_scores(data_array):
+    with torch.no_grad():
+        tensor_data = torch.FloatTensor(data_array).to(cfg.device)
+        feat = critic(tensor_data).detach().cpu().numpy()
+        diff = feat - mu_healthy
+        mahal_sq = np.sum(np.dot(diff, cov_inv) * diff, axis=1)
+        return np.log(np.sqrt(np.maximum(mahal_sq, 1e-10)))
+
+# 1. Real Data Threshold (Val_H 기준)
+a_hat_val_h = get_a_hat_scores(Val_H)
+a_th_real = np.mean(a_hat_val_h) + 2 * np.std(a_hat_val_h)
+print(f" -> 🔴 Real Threshold (a_th_real) set to: {a_th_real:.4f}")
+
+# 2. Synthetic Data Threshold (Synthetic DI 0.00 기준)
+data_s_0 = load_damage_data(os.path.join(cfg.SYNTH_DATA_DIR, "Synthetic_B_DI_0.00.txt"), is_synth=True)
+a_hat_synth_0 = get_a_hat_scores(data_s_0)
+a_th_synth = np.mean(a_hat_synth_0) + 2 * np.std(a_hat_synth_0)
+print(f" -> 🔵 Synthetic Threshold (a_th_synth) set to: {a_th_synth:.4f}")
+
+def calculate_pod_curve(x_data, y_data, a_th, x_range):
+    """선형 회귀선과 잔차를 바탕으로 Threshold 윗부분의 넓이(POD)와 신뢰구간을 계산"""
+    n = len(x_data)
+    slope, intercept, _, _, _ = linregress(x_data, y_data)
+    
+    # 잔차 표준편차 (Residual Standard Deviation)
+    y_pred = slope * x_data + intercept
+    sigma_res = np.sqrt(np.sum((y_data - y_pred)**2) / (n - 2))
+    
+    # 예측 평균(mu_y) 및 Threshold 위쪽 정규분포 넓이(Mean POD) 계산
+    mu_y_vals = slope * x_range + intercept
+    z_vals = (mu_y_vals - a_th) / sigma_res
+    mean_pod = norm.cdf(z_vals) 
+    
+    # 95% 신뢰 하한선 (Lower Confidence Bound)
+    mean_x = np.mean(x_data)
+    s_xx = np.sum((x_data - mean_x)**2)
+    var_z = (1/n) + ((x_range - mean_x)**2 / s_xx) + (z_vals**2 / (2 * (n - 1)))
+    se_z = np.sqrt(var_z)
+    
+    z_lcb = z_vals - norm.ppf(0.95) * se_z 
+    pod_95_lcb = norm.cdf(z_lcb)
+    
+    return mean_pod, pod_95_lcb, slope, intercept
+
+print("\n=== Phase 2: Plotting Scatter with Independent Thresholds ===")
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+# Real Data Scatter
+slope_r, intercept_r, r_val_r, _, _ = linregress(all_real_x, all_real_y)
+ax1.scatter(all_real_x, all_real_y, alpha=0.1, color='red', s=10, label='Individual Samples')
+x_vals_r = np.array([min(all_real_x), max(all_real_x)])
+ax1.plot(x_vals_r, slope_r * x_vals_r + intercept_r, 'k--', linewidth=2.5, label=f'Trend ($R^2$={r_val_r**2:.2f})')
+ax1.axhline(y=a_th_real, color='darkred', linestyle='-', linewidth=2, label=f'Real Threshold ({a_th_real:.2f})')
+ax1.fill_between(x_vals_r, a_th_real, ax1.get_ylim()[1], color='red', alpha=0.05, label='Detection Zone')
+
+ax1.set_title("Real Data: â vs a with Threshold", fontweight='bold')
+ax1.set_xlabel("Damage Case, a (%)"); ax1.set_ylabel("Damage Index, â (Log Mahalanobis)")
+ax1.grid(True, linestyle=':', alpha=0.7); ax1.legend()
+
+# Synthetic Data Scatter
+slope_s, intercept_s, r_val_s, _, _ = linregress(all_synth_x, all_synth_y)
+ax2.scatter(all_synth_x, all_synth_y, alpha=0.05, color='blue', s=10, label='Individual Samples')
+x_vals_s = np.array([0.0, 1.0])
+ax2.plot(x_vals_s, slope_s * x_vals_s + intercept_s, 'k--', linewidth=2.5, label=f'Trend ($R^2$={r_val_s**2:.2f})')
+ax2.axhline(y=a_th_synth, color='darkblue', linestyle='-', linewidth=2, label=f'Synth Threshold ({a_th_synth:.2f})')
+ax2.fill_between(x_vals_s, a_th_synth, ax2.get_ylim()[1], color='blue', alpha=0.05, label='Detection Zone')
+
+ax2.set_title("Synthetic Data: â vs a with Threshold", fontweight='bold')
+ax2.set_xlabel("Input Synthetic DI, a"); ax2.set_ylabel("Damage Index, â (Log Mahalanobis)")
+ax2.grid(True, linestyle=':', alpha=0.7); ax2.legend()
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "Scatter_Independent_Thresholds.png"), dpi=300)
+plt.show()
+
+print("\n=== Phase 3: Plotting Final POD Curves ===")
+fig2, (ax3, ax4) = plt.subplots(1, 2, figsize=(16, 6))
+
+# Real Data - POD Curve
+x_range_r = np.linspace(0, 50, 200)
+pod_mean_r, pod_lcb_r, _, _ = calculate_pod_curve(all_real_x, all_real_y, a_th_real, x_range_r)
+
+ax3.plot(x_range_r, pod_mean_r, 'r-', linewidth=3, label='Mean POD')
+ax3.plot(x_range_r, pod_lcb_r, 'r--', linewidth=2, label='95% Lower Confidence Bound')
+ax3.axhline(y=0.9, color='gray', linestyle=':', label='90% POD Target')
+ax3.set_title("Final POD Curve (Real Data)", fontweight='bold')
+ax3.set_xlabel("Damage Case, a (%)"); ax3.set_ylabel("Probability of Detection (POD)")
+ax3.set_ylim([0, 1.05]); ax3.grid(True, linestyle=':', alpha=0.7); ax3.legend(loc='lower right')
+
+# Synthetic Data - POD Curve
+x_range_s = np.linspace(0, 1.0, 200)
+pod_mean_s, pod_lcb_s, _, _ = calculate_pod_curve(all_synth_x, all_synth_y, a_th_synth, x_range_s)
+
+ax4.plot(x_range_s, pod_mean_s, 'b-', linewidth=3, label='Mean POD')
+ax4.plot(x_range_s, pod_lcb_s, 'b--', linewidth=2, label='95% Lower Confidence Bound')
+ax4.axhline(y=0.9, color='gray', linestyle=':', label='90% POD Target')
+ax4.set_title("Final POD Curve (Synthetic Data)", fontweight='bold')
+ax4.set_xlabel("Input Synthetic DI, a"); ax4.set_ylabel("Probability of Detection (POD)")
+ax4.set_ylim([0, 1.05]); ax4.grid(True, linestyle=':', alpha=0.7); ax4.legend(loc='lower right')
+
+plt.tight_layout()
+plt.savefig(os.path.join(cfg.SAVE_DIR, "Final_POD_Curves_Independent.png"), dpi=300)
+plt.show()
+
+print("✅ 최종 POD 분석 완료! 각 데이터의 베이스라인에 맞춘 독립적 Threshold가 적용되었습니다.")
